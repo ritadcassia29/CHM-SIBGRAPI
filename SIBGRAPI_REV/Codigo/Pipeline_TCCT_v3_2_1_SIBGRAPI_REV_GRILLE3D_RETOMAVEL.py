@@ -6496,7 +6496,7 @@ class CoAtencaoTrimodal(nn.Module):
         nn.init.trunc_normal_(self.pos, std=0.02)
         nn.init.trunc_normal_(self.mod, std=0.02)
 
-    def forward(self, fo, fl, fp, reliability):
+    def forward(self, fo, fl, fp, reliability, physics_features=None):
         feats = [fo, fl, fp]
         seq = []
         for j, f in enumerate(feats):
@@ -6525,6 +6525,21 @@ class CoAtencaoTrimodal(nn.Module):
             torch.cat([modal, reliability.unsqueeze(-1)], dim=-1)
         ).squeeze(-1)
         pesos_gate = torch.softmax(logits, dim=1)
+        if physics_features is not None:
+            # Physics-validity supplies a soft prior for the two SAR branches;
+            # the learned gate retains most of the freedom to override it.
+            rvog_valid = torch.stack([
+                physics_features[:, 6].clamp(0, 1),
+                physics_features[:, 13].clamp(0, 1),
+            ], dim=1)
+            prior_logits = torch.stack([
+                reliability[:, 0],
+                reliability[:, 1] + torch.log(rvog_valid[:, 0] + 1e-4),
+                reliability[:, 2] + torch.log(rvog_valid[:, 1] + 1e-4),
+            ], dim=1)
+            prior = torch.softmax(prior_logits, dim=1)
+            any_physics = rvog_valid.max(dim=1, keepdim=True).values
+            pesos_gate = pesos_gate + 0.15 * any_physics * (prior - pesos_gate)
         mapas = [
             t.transpose(1, 2).reshape(-1, t.shape[-1], 8, 8)
             for t in (to, tl, tp)
@@ -6562,10 +6577,10 @@ class TCCTv2(nn.Module):
         self.register_buffer("target_mean",torch.tensor(float(mean),dtype=torch.float32))
         self.register_buffer("target_std",torch.tensor(float(std),dtype=torch.float32))
 
-    def forward(self,sar_l,sar_p,opt,quality,retornar_xai=False):
+    def forward(self,sar_l,sar_p,opt,quality,retornar_xai=False,physics_features=None):
         lr,li=sar_l; pr,pi=sar_p
         fl,sl=self.enc_l(lr,li); fp,sp=self.enc_p(pr,pi); fo,so=self.enc_o(opt)
-        mapas,pesos,atencao_modal=self.coatt(fo,fl,fp,quality)
+        mapas,pesos,atencao_modal=self.coatt(fo,fl,fp,quality,physics_features)
         ponderados=[mapas[j]*pesos[:,j,None,None,None] for j in range(3)]
         z8=self.fuse8(torch.cat(ponderados,1))
         skips=[so*pesos[:,0,None,None,None],sl*pesos[:,1,None,None,None],sp*pesos[:,2,None,None,None]]
@@ -6622,7 +6637,7 @@ class TCCTSemCoAtencao(nn.Module):
         self.register_buffer("target_mean", torch.tensor(float(mean), dtype=torch.float32))
         self.register_buffer("target_std", torch.tensor(float(std), dtype=torch.float32))
 
-    def forward(self, sar_l, sar_p, opt, quality, retornar_xai=False):
+    def forward(self, sar_l, sar_p, opt, quality, retornar_xai=False, physics_features=None):
         lr, li = sar_l; pr, pi = sar_p
         fl, sl = self.enc_l(lr, li)
         fp, sp = self.enc_p(pr, pi)
@@ -6655,7 +6670,7 @@ class CNNFusaoAntecipada(nn.Module):
         self.dec=nn.Sequential(nn.Conv2d(64,32,3,padding=1),nn.GELU(),nn.Upsample((30,30),mode="bilinear",align_corners=False),nn.Conv2d(32,16,3,padding=1),nn.GELU())
         self.head=CabecaGlobalLocal(64,0.1)
         self.register_buffer("target_mean",torch.tensor(stats.target_mean)); self.register_buffer("target_std",torch.tensor(stats.target_std))
-    def forward(self,sar_l,sar_p,opt,quality,retornar_xai=False):
+    def forward(self,sar_l,sar_p,opt,quality,retornar_xai=False,physics_features=None):
         lr,li=sar_l; pr,pi=sar_p; omap=opt[:,:,None,None].expand(-1,-1,30,30)
         x=torch.cat([omap,lr,li,pr,pi],1); z=self.net(x); loc=self.dec(z); pn=self.head(z.mean((-2,-1)),loc)
         return self.target_mean+self.target_std*pn,pn,None
@@ -6667,7 +6682,7 @@ class ViTDenso(nn.Module):
         self.pos=nn.Parameter(torch.zeros(1,225,dim)); enc=nn.TransformerEncoderLayer(dim,heads,dim*4,0.1,batch_first=True,norm_first=True,activation="gelu")
         self.tr=nn.TransformerEncoder(enc,layers); self.dec=nn.Sequential(nn.Conv2d(dim,32,3,padding=1),nn.GELU(),nn.Upsample((30,30),mode="bilinear",align_corners=False),nn.Conv2d(32,16,3,padding=1),nn.GELU())
         self.head=CabecaGlobalLocal(dim,0.1); self.register_buffer("target_mean",torch.tensor(stats.target_mean)); self.register_buffer("target_std",torch.tensor(stats.target_std)); nn.init.trunc_normal_(self.pos,std=.02)
-    def forward(self,sar_l,sar_p,opt,quality,retornar_xai=False):
+    def forward(self,sar_l,sar_p,opt,quality,retornar_xai=False,physics_features=None):
         lr,li=sar_l; pr,pi=sar_p; omap=opt[:,:,None,None].expand(-1,-1,30,30)
         z=self.embed(torch.cat([omap,lr,li,pr,pi],1)); t=z.flatten(2).transpose(1,2)+self.pos; t=self.tr(t); z=t.transpose(1,2).reshape(-1,t.shape[-1],15,15)
         pn=self.head(t.mean(1),self.dec(z)); return self.target_mean+self.target_std*pn,pn,None
@@ -6710,6 +6725,17 @@ def preparar_batch_v2(batch,stats:StatsTreino,device,ablation="completo"):
         extras[f"physics_valid_{band}"]=batch[f"physics_valid_{band}"].bool().to(device).flatten()
     extras["physics_valid"]=batch["physics_valid"].bool().to(device).flatten()
     return opt,sl,sp,quality,y,mask,extras
+
+
+def vetor_condicionamento_rvog(extras):
+    """Atributos RVoG e máscaras para a regularização suave do gating."""
+    cols=[]
+    for band in ("l", "p"):
+        for key in (f"gamma_volume_{band}", f"gamma_volume_derot_{band}"):
+            cols.extend([extras[key+"_real"], extras[key+"_imag"]])
+        cols.extend([extras[f"kz_{band}"], extras[f"rvog_a_{band}"]])
+        cols.append(extras[f"physics_valid_{band}"].float())
+    return torch.nan_to_num(torch.stack(cols,dim=1),nan=0.0,posinf=0.0,neginf=0.0)
 
 
 def diferencas_validas(x,mask):
@@ -6989,7 +7015,8 @@ def _avaliar_modelo_completo(
                 batch, stats, device, ablation
             )
             pred_m, pred_norm, xai_saida = model(
-                sar_l, sar_p, opt, quality, retornar_xai=xai
+                sar_l, sar_p, opt, quality, retornar_xai=xai,
+                physics_features=vetor_condicionamento_rvog(extras),
             )
 
             if criterio is not None:
@@ -7094,7 +7121,7 @@ def executar_sobreajuste_minimo(
             batch, stats, device, ablation
         )
         optimizer.zero_grad(set_to_none=True)
-        pred_m, pred_norm, _ = model(sar_l, sar_p, opt, quality)
+        pred_m, pred_norm, _ = model(sar_l, sar_p, opt, quality, physics_features=vetor_condicionamento_rvog(extras))
         loss, _ = criterio(pred_m, pred_norm, y, mask, extras)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), CFG.treino.grad_clip)
@@ -7517,7 +7544,7 @@ def treinar_fase(
                 batch, stats, device, ablation
             )
             optimizer.zero_grad(set_to_none=True)
-            pred_m, pred_norm, _ = model(sar_l, sar_p, opt, quality)
+            pred_m, pred_norm, _ = model(sar_l, sar_p, opt, quality, physics_features=vetor_condicionamento_rvog(extras))
             loss, comps = criterio(pred_m, pred_norm, y, mask, extras)
 
             if not torch.isfinite(loss):
@@ -9791,7 +9818,7 @@ def exportar_mapa_30m(model,dataset,indices,stats,caminho_chm:Path,device=DEVICE
     loader=DataLoader(Subset(dataset,list(map(int,indices))),batch_size=CFG.treino.batch_size,shuffle=False,num_workers=0);model.eval();cursor=0
     with torch.no_grad():
         for b in tqdm(loader,desc="Inferência mapa 30 m"):
-            o,sl,sp,q,y,m,e=preparar_batch_v2(b,stats,device,ablation);pm,_,_=model(sl,sp,o,q);den=m.sum((1,2,3)).clamp_min(1);pred=((pm*m).sum((1,2,3))/den).cpu().numpy()
+            o,sl,sp,q,y,m,e=preparar_batch_v2(b,stats,device,ablation);pm,_,_=model(sl,sp,o,q,physics_features=vetor_condicionamento_rvog(e));den=m.sum((1,2,3)).clamp_min(1);pred=((pm*m).sum((1,2,3))/den).cpu().numpy()
             for k,v in enumerate(pred):
                 idx=int(indices[cursor+k]);row=dataset.index.iloc[idx];arr[int(row.landsat_row),int(row.landsat_col)]=v
             cursor+=len(pred)
@@ -9814,7 +9841,7 @@ def exportar_mosaico_denso_chm(model,dataset,indices,stats,caminho_saida:Path,de
     model.eval()
     with torch.no_grad():
         for b in tqdm(loader,desc="Mosaico CHM denso"):
-            o,sl,sp,q,y,m,e=preparar_batch_v2(b,stats,device,ablation);pm,_,_=model(sl,sp,o,q);pred=pm.cpu();wins=b["chm_window"].numpy()
+            o,sl,sp,q,y,m,e=preparar_batch_v2(b,stats,device,ablation);pm,_,_=model(sl,sp,o,q,physics_features=vetor_condicionamento_rvog(e));pred=pm.cpu();wins=b["chm_window"].numpy()
             for z,win in zip(pred,wins):
                 r0,c0,h,w=map(int,win);zz=F.interpolate(z[None],size=(h,w),mode="bilinear",align_corners=False)[0,0].numpy();soma[r0:r0+h,c0:c0+w]+=zz;cont[r0:r0+h,c0:c0+w]+=1
     arr=np.divide(soma,cont,out=np.full_like(soma,np.nan),where=cont>0);perfil.update(driver="GTiff",count=1,dtype="float32",nodata=-9999.0,compress="deflate")
